@@ -1,0 +1,18 @@
+node_modules/
+dist/
+.wrangler/
+.dev.vars
+*.local
+.env
+.env.*
+!.env.example
+__pycache__/
+.venv/
+.pytest_cache/
+*.pyc
+coverage/
+.DS_Store
+# secrets and key material never belong in this public repository
+*.key
+*.pem
+secrets/
