@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Ephemeral cluster test: create a throwaway K3s cluster (k3d), deploy the worker from the
+# real manifests, run the end-to-end smoke test through it, assert the security policies
+# enforce, and delete the cluster. Used by CI and runnable locally.
+#
+# Expects the control plane to be running on this machine at port 8787, and
+# scripts/dev-setup.mjs to have been run.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+CLUSTER=tz-ci
+NS=tranzscriber
+K3S_IMAGE="rancher/k3s:v1.37.4-k3s1" # same release as infra/node/install-k3s.sh installs
+export KUBECONFIG="${ROOT}/.dev/kubeconfig-ci"
+
+cleanup() { k3d cluster delete "${CLUSTER}" >/dev/null 2>&1 || true; rm -f "${KUBECONFIG}"; }
+trap cleanup EXIT
+cleanup
+
+docker build -q -t tzworker:ci "${ROOT}/apps/worker" >/dev/null
+k3d cluster create "${CLUSTER}" --image "${K3S_IMAGE}" --no-lb --wait --kubeconfig-update-default=false \
+  --k3s-arg "--disable=traefik@server:0" --k3s-arg "--disable=servicelb@server:0" --k3s-arg "--disable=metrics-server@server:0" >/dev/null
+k3d kubeconfig get "${CLUSTER}" >"${KUBECONFIG}"
+k3d image import tzworker:ci -c "${CLUSTER}" >/dev/null
+
+kubectl apply -k "${ROOT}/deploy/k8s/bootstrap" >/dev/null
+kubectl -n "${NS}" create secret generic worker-secrets \
+  --from-file=token="${ROOT}/.dev/worker-token.txt" --from-file=identity="${ROOT}/.dev/pool-identity.txt" >/dev/null
+kubectl apply -k "${ROOT}/deploy/k8s/clusters/ci" >/dev/null
+# Ready means the worker reached the control plane with its token, through the network policy.
+kubectl -n "${NS}" rollout status deploy/worker --timeout=180s
+
+echo "== end to end through the cluster"
+(cd "${ROOT}/apps/smoke" && node src/smoke.ts "${API_URL:-http://localhost:8787}")
+
+fail() { echo "FAIL: $1" >&2; exit 1; }
+
+echo "== pod security: a pod that does not meet 'restricted' is refused"
+if kubectl -n "${NS}" run bad --image=busybox --restart=Never -- true >/dev/null 2>&1; then fail "non-restricted pod was admitted"; fi
+
+echo "== network policy: the worker reaches the control plane's port and nothing else"
+probe='
+import socket, sys
+def reachable(host, port):
+    s = socket.socket(); s.settimeout(4)
+    try: s.connect((host, port)); return True
+    except OSError: return False
+ok = reachable("host.k3d.internal", 8787) and not reachable("1.1.1.1", 443) and not reachable("kubernetes.default.svc", 443)
+sys.exit(0 if ok else 1)'
+kubectl -n "${NS}" exec deploy/worker -- /venv/bin/python -c "${probe}" || fail "network policy does not enforce as expected"
+
+echo "== pod hardening"
+kubectl -n "${NS}" exec deploy/worker -- sh -c '[ "$(id -u)" = 10001 ] && ! touch /probe 2>/dev/null && [ ! -e /var/run/secrets/kubernetes.io ]' ||
+  fail "pod is root, has a writable root filesystem, or holds an API token"
+
+echo "== reconciler rights are confined to the namespace"
+[ "$(kubectl auth can-i create deployments -n kube-system --as="system:serviceaccount:${NS}:flux-reconciler")" = no ] || fail "reconciler can write outside its namespace"
+
+echo "PASS"

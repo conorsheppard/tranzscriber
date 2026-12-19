@@ -1,0 +1,13 @@
+# In the test cluster the control plane runs on the machine hosting the cluster, whose
+# address differs between machines, so the destination is limited by port only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-control-plane
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: worker }
+  policyTypes: [Egress]
+  egress:
+    - ports:
+        - { protocol: TCP, port: 8787 }
