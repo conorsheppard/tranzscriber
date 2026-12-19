@@ -1,0 +1,12 @@
+# Applied once at cluster bootstrap, by an administrator. Flux's reconciler is confined
+# to this namespace and cannot create or change cluster-scoped objects like this one.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tranzscriber
+  labels:
+    # Pod Security Admission: the API server itself rejects any pod in this namespace that
+    # is not "restricted" (non-root, no privilege escalation, all capabilities dropped,
+    # default seccomp profile). No extra policy engine is needed for this.
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest

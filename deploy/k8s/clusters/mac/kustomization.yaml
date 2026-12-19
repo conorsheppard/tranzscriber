@@ -1,0 +1,18 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: tranzscriber
+resources:
+  - ../../base
+  - control-plane-egress.yaml
+patches:
+  - target: { kind: Deployment, name: worker }
+    patch: |
+      - op: replace
+        path: /spec/template/spec/containers/0/env/0/value
+        value: http://192.168.5.2:8787
+images:
+  # Written by `scripts/mac-cluster promote`. Images are referenced by digest, never by
+  # tag: a digest names exact bytes, so what was tested is what runs.
+  - name: tzworker
+    newName: host.lima.internal:5001/tranzscriber/worker
+    digest: sha256:422d6363996abe209eae4acf41eb7e8d9e2565fdb87dfad09889c227859818cb
