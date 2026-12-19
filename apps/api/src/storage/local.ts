@@ -9,6 +9,7 @@ export class LocalStore implements AudioStore {
 
   async put(key: string, body: ReadableStream, bytes: number): Promise<StoredPart> {
     const obj = await this.bucket.put(key, fixedLength(body, bytes));
+    if (!obj) throw new Error("store rejected the object");
     return { etag: obj.etag, bytes };
   }
 
