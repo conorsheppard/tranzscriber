@@ -16,3 +16,6 @@ coverage/
 *.key
 *.pem
 secrets/
+.dev.vars.*
+# local development secrets written by scripts/dev-setup.mjs
+.dev/
