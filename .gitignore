@@ -19,3 +19,5 @@ secrets/
 .dev.vars.*
 # local development secrets written by scripts/dev-setup.mjs
 .dev/
+test-results/
+playwright-report/
