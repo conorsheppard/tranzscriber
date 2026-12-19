@@ -9,4 +9,6 @@ export default defineConfig({
     proxy: { "/v1": "http://localhost:8787" },
   },
   build: { sourcemap: true },
+  // Unit tests only. The browser tests in e2e/ belong to Playwright and need a running stack.
+  test: { include: ["test/**/*.test.ts"] },
 });
