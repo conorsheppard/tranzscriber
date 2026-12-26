@@ -54,7 +54,8 @@ COPY --from=whisper /src/samples/jfk.wav /usr/local/share/tranzscriber/selftest.
 COPY --from=build /src/target/quarkus-app /app
 USER 10001
 EXPOSE 8080
-# MaxRAMPercentage: the JVM's heap is a share of the container's memory limit, leaving the
-# rest for whisper-cli and the decoded audio, which live outside the heap.
-ENV JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=25 -XX:+ExitOnOutOfMemoryError -Djava.util.logging.manager=org.jboss.logmanager.LogManager"
+# MaxRAMPercentage: the JVM's heap is a small share of the container's memory limit (about
+# 300 MB of 2 GiB). Most of the memory is needed outside the heap, by whisper-cli and the
+# decoded audio.
+ENV JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=15 -XX:+ExitOnOutOfMemoryError -Djava.util.logging.manager=org.jboss.logmanager.LogManager"
 ENTRYPOINT ["java", "-jar", "/app/quarkus-run.jar"]

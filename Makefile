@@ -40,7 +40,7 @@ dev-web: ## Run the interface with hot reload at http://localhost:5173 (needs `m
 
 worker: ## Run a worker as a plain container (ENGINE=fake for the placeholder engine, MODEL=tiny.en to change model)
 	docker build -q -t tzworker:dev apps/worker
-	docker run --rm --cpus 2 --memory 1536m --read-only \
+	docker run --rm --cpus 2 --memory 2g --read-only \
 	  --tmpfs /work:mode=1777 --tmpfs /spool:mode=1777 --tmpfs /tmp \
 	  -v "$(CURDIR)/.dev":/secrets:ro -p 127.0.0.1:8080:8080 \
 	  -e TZ_API_URL=http://host.docker.internal:8787 -e TZ_ENGINE=$(ENGINE) -e TZ_MODEL=$(MODEL) $(WORKER_ENV) tzworker:dev

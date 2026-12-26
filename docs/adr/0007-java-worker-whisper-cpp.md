@@ -30,14 +30,17 @@
   It counts against the pod's memory limit.
 - **Image size.** About 1.5 GB: a Java runtime, FFmpeg with its libraries, and the model.
   A slimmer FFmpeg build is the obvious reduction and has not been done.
-- **Memory profile and Oracle's idle rule.** The model is in memory only while a job runs.
+- **Memory profile and Oracle's idle rule.** Memory is used only while a job runs, and then
+  a lot of it: about 1 GB in whisper.cpp for a 65-minute recording, so the pod's limit is 2 GiB.
   An idle 8 GB node would sit under Oracle's 20% memory line, so the node will be sized to
-  the workload instead (decided from measurement in milestone 4).
+  the workload instead (4 to 6 GB, decided from measurement in milestone 4).
 - **A second language in the repository** (TypeScript and Java). The encryption format is the
   shared surface; one vector file is read by both test suites, so they cannot drift apart silently.
 
 ## Details worth knowing
 
+- **Do not pass `-nt` to whisper.cpp.** It looks like a display option and silently drops
+  parts of longer recordings. The benchmark found this; see `docs/measurements/2026-12-26-model-benchmark.md`.
 - **Voice detection is on.** Without it Whisper invents text for audio that has no speech
   (measured: silence gave "you", noise gave "(machine whirring)"). With whisper.cpp's
   built-in Silero detector both give nothing, and the job fails with the reason `no_speech`.

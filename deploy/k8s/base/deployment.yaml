@@ -69,11 +69,14 @@ spec:
             # the node cannot be overcommitted. No CPU limit: a limit would throttle
             # transcription even when the node is otherwise idle.
             #
-            # What the memory covers, for the longest accepted recording (65 minutes):
-            # the JVM (about 300 Mi), one whisper.cpp process with base.en (about 410 Mi),
-            # and the audio held in the memory-backed work volume (up to about 220 Mi).
-            requests: { cpu: 250m, memory: 1536Mi }
-            limits: { memory: 1536Mi }
+            # What the memory covers, measured for the longest accepted recording (65 minutes):
+            # whisper.cpp about 1,000 Mi (it holds the whole recording in memory in several
+            # forms; the model is the smaller part), the JVM about 260 Mi, and the audio in
+            # the memory-backed work volume up to about 220 Mi. With 1.5 Gi the kernel had to
+            # keep reclaiming memory and transcription ran at half speed.
+            # See docs/measurements/2026-12-26-model-benchmark.md.
+            requests: { cpu: 250m, memory: 2Gi }
+            limits: { memory: 2Gi }
           volumeMounts:
             - { name: secrets, mountPath: /secrets, readOnly: true }
             - { name: tmp, mountPath: /tmp }
