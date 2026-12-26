@@ -47,9 +47,18 @@ for (;;) {
 }
 
 const text = await openTranscript(link.identity, await api.transcript(job.id));
-const expected = createHash("sha256").update(bytes).digest("hex");
-if (!text.includes(expected)) throw new Error("transcript does not carry the file's fingerprint");
-step("transcript decrypted; fingerprint matches the uploaded file");
+// With a real speech engine, SMOKE_EXPECT is a phrase the transcript must contain.
+// Without it, the fake engine's fingerprint of the audio is expected.
+const phrase = process.env.SMOKE_EXPECT;
+if (phrase) {
+  const words = (t: string) => t.toLowerCase().replace(/[^a-z0-9 ]+/g, " ").replace(/\s+/g, " ");
+  if (!words(text).includes(words(phrase).trim())) throw new Error("transcript does not contain the expected phrase");
+  step("transcript decrypted; it contains the expected phrase");
+} else {
+  const expected = createHash("sha256").update(bytes).digest("hex");
+  if (!text.includes(expected)) throw new Error("transcript does not carry the file's fingerprint");
+  step("transcript decrypted; fingerprint matches the uploaded file");
+}
 
 await api.deleteJob(job.id);
 step("job deleted. PASS");

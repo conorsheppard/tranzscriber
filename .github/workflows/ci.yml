@@ -41,7 +41,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # The image's test stage runs pytest against the hash-locked dependencies it ships with.
+      # The image's test stage runs the JUnit tests with the same JDK and dependencies it ships with.
       - run: docker build --target test apps/worker
 
   end-to-end:
@@ -73,7 +73,9 @@ jobs:
       - name: browser tests
         run: |
           # A worker outside the cluster serves these; the cluster above has been deleted.
+          # The fake engine returns a fingerprint of the audio it received, which is what these tests assert.
           docker run -d --network host -v "$PWD/.dev":/secrets:ro --user "$(id -u)" \
+            --tmpfs /work:mode=1777 --tmpfs /spool:mode=1777 -e TZ_ENGINE=fake \
             -e TZ_API_URL=http://localhost:8787 -e TZ_TOKEN_FILE=/secrets/worker-token.txt \
             -e TZ_IDENTITY_FILE=/secrets/pool-identity.txt tzworker:ci
           cd apps/web && pnpm exec playwright install --with-deps chromium && pnpm exec playwright test
