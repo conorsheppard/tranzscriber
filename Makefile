@@ -60,6 +60,7 @@ test-worker: ## Worker tests (JUnit), run inside its image build; no local JDK n
 
 smoke: ## End-to-end test with real speech, no browser (needs `make dev` and `make worker`)
 	cd apps/smoke && SMOKE_EXPECT="ask not what your country can do for you" node src/smoke.ts $(API_URL) samples/jfk.wav
+	cd apps/smoke && SMOKE_EXPECT="the celebrated doctor" SMOKE_MIN_WORDS=470 node src/smoke.ts $(API_URL) samples/librispeech-4350-10919.webm
 
 smoke-fake: ## The same with random bytes (needs `make dev` and `make worker ENGINE=fake`)
 	cd apps/smoke && node src/smoke.ts $(API_URL)

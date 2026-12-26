@@ -30,8 +30,16 @@ public class ControlPlane {
 
     /** The control plane answered with an unexpected status. */
     public static class ProtocolError extends IOException {
+        private final int status;
+
         public ProtocolError(int status) {
             super("unexpected status " + status);
+            this.status = status;
+        }
+
+        /** True for 4xx: the request itself is wrong, so sending it again cannot help. */
+        public boolean permanent() {
+            return status >= 400 && status < 500;
         }
     }
 

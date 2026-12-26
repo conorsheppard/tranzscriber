@@ -94,10 +94,13 @@ public class WhisperEngine implements Engine {
         context.duration(duration);
 
         Path wav = workDir.resolve(audio.getFileName() + ".wav");
+        Path outBase = workDir.resolve(audio.getFileName() + ".out");
+        Path outText = workDir.resolve(audio.getFileName() + ".out.txt");
         try {
             // -vn -sn -dn: audio only. -map 0:a:0: the first audio stream, nothing else.
             Output decoded = run(
-                    List.of("ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-i", audio.toString(),
+                    List.of("ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+                            "-protocol_whitelist", "file", "-i", audio.toString(),
                             "-vn", "-sn", "-dn", "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
                             "-f", "wav", "-y", wav.toString()),
                     context.deadline(), null);
@@ -105,10 +108,16 @@ public class WhisperEngine implements Engine {
             Files.deleteIfExists(audio); // the compressed original is no longer needed: free its memory
 
             // --vad: skip stretches without speech. Whisper invents text for silence and noise otherwise.
-            // -np/-nt: print only the text, without timestamps. -pp: report progress on stderr.
+            // -otxt -of: write the plain text to a file. -pp: report progress on stderr.
+            //
+            // Do NOT add -nt ("no timestamps") to get clean output. It does more than change
+            // the printing: the model then decodes without timestamp tokens and often stops
+            // early in a 30-second window, silently dropping the rest of it. Measured on a
+            // 3.5-minute test recording: 219 words with -nt, 500 without (498 spoken).
             Output result = run(
                     List.of("whisper-cli", "-m", model.toString(), "-t", String.valueOf(threads), "-l", "en",
-                            "--vad", "-vm", vadModel.toString(), "-nt", "-pp", "-f", wav.toString()),
+                            "--vad", "-vm", vadModel.toString(), "-pp", "-otxt", "-of", outBase.toString(),
+                            "-f", wav.toString()),
                     context.deadline(),
                     line -> {
                         Matcher m = PROGRESS.matcher(line);
@@ -117,18 +126,26 @@ public class WhisperEngine implements Engine {
                     });
             if (result.exit != 0) throw new IOException("whisper-cli exited with " + result.exit);
 
-            String text = Transcript.format(result.stdout);
+            String text = Files.exists(outText) ? Transcript.format(Files.readString(outText)) : "";
             if (text.isEmpty()) throw new InputException("no_speech");
             return new Result(text, duration);
         } finally {
             Files.deleteIfExists(wav);
+            Files.deleteIfExists(outText);
         }
     }
 
-    /** Identify the container and length without decoding. Refuses what is not on the allow-list. */
+    /**
+     * Identify the container and length without decoding. Refuses what is not on the allow-list.
+     *
+     * "-protocol_whitelist file" (here and for ffmpeg): some media formats can name other
+     * files or network addresses to read from. The decoder may open local files only, and
+     * playlist-like formats that would use this are not on the allow-list in the first place.
+     */
     private int probe(Path audio, Context context) throws InputException, IOException, InterruptedException {
         Output out = run(
-                List.of("ffprobe", "-v", "error", "-show_entries", "format=format_name,duration",
+                List.of("ffprobe", "-v", "error", "-protocol_whitelist", "file",
+                        "-show_entries", "format=format_name,duration",
                         "-of", "default=noprint_wrappers=1", audio.toString()),
                 context.deadline(), null);
         if (out.exit != 0) throw new InputException("unsupported_format");

@@ -112,11 +112,17 @@ public class Pipeline {
             byte[] key = Crypto.unwrapContentKey(job.keyEnvelope(), identities);
             try (InputStream in = controlPlane.audio(job); OutputStream out = Files.newOutputStream(source)) {
                 Crypto.decryptParts(in, out, key, job);
+            } catch (ControlPlane.LeaseLost | ControlPlane.SourceLost e) {
+                throw e;
+            } catch (IOException e) {
+                // The download failed or broke off: not the job's fault and not the engine's.
+                throw new Infrastructure();
             }
             Engine.Result result = engine.transcribe(source, progress);
             progress.durationS = result.durationS() != null ? result.durationS() : progress.durationS;
             spool.put(job.id(), Crypto.sealTranscript(result.text(), job.transcriptRecipient()));
-            heartbeat.shutdownNow(); // the work is done; what remains is delivery
+            // The heartbeat keeps running while the result is delivered, so a slow or briefly
+            // unavailable control plane does not let the lease lapse and the work be repeated.
             outcome = submit(job.id(), progress.durationS, 20);
         } catch (ControlPlane.LeaseLost e) {
             outcome = "lease_lost";
@@ -139,9 +145,10 @@ public class Pipeline {
                 }
                 outcome = "released";
             }
+        } catch (Infrastructure e) {
+            outcome = report(job, "infrastructure", "control_plane");
         } catch (IOException e) {
-            outcome = report(job, e instanceof ControlPlane.ProtocolError || isNetwork(e) ? "infrastructure" : "worker",
-                    e instanceof ControlPlane.ProtocolError || isNetwork(e) ? "control_plane" : "engine");
+            outcome = report(job, "worker", "engine");
         } catch (RuntimeException e) {
             WorkerLog.problem("pipeline_error", e);
             outcome = report(job, "worker", "exception");
@@ -168,7 +175,7 @@ public class Pipeline {
                 spool.remove(jobId);
                 return completion.name().toLowerCase();
             } catch (ControlPlane.ProtocolError e) {
-                if (e.getMessage().contains(" 4")) { // a 4xx will not change on retry
+                if (e.permanent()) {
                     try {
                         spool.remove(jobId);
                     } catch (IOException ignored) {
@@ -195,11 +202,6 @@ public class Pipeline {
         return failureClass + ":" + code;
     }
 
-    private static boolean isNetwork(IOException e) {
-        return e instanceof java.net.ConnectException
-                || e instanceof java.net.http.HttpTimeoutException
-                || e instanceof java.nio.channels.ClosedChannelException
-                || e instanceof java.net.SocketException
-                || (e.getMessage() != null && e.getMessage().contains("connection"));
-    }
+    /** The control plane or the network failed while the audio was being fetched. */
+    private static final class Infrastructure extends Exception {}
 }

@@ -33,7 +33,7 @@ ffmpeg -nostdin -loglevel error -y -f lavfi -i "sine=frequency=440:sample_rate=1
 
 run() { # run <model> <files...> : transcribe, recording elapsed time and peak memory
   local model="$1"; shift
-  whisper-cli -m "/models/ggml-$model.bin" -t "$THREADS" -l en --vad -vm /models/ggml-silero-vad.bin -nt -otxt "$@" \
+  whisper-cli -m "/models/ggml-$model.bin" -t "$THREADS" -l en --vad -vm /models/ggml-silero-vad.bin -otxt "$@" \
     > /dev/null 2> "/out/log/$model.log" &
   local pid=$! peak=0 now
   while kill -0 "$pid" 2>/dev/null; do

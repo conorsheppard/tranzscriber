@@ -53,7 +53,11 @@ const phrase = process.env.SMOKE_EXPECT;
 if (phrase) {
   const words = (t: string) => t.toLowerCase().replace(/[^a-z0-9 ]+/g, " ").replace(/\s+/g, " ");
   if (!words(text).includes(words(phrase).trim())) throw new Error("transcript does not contain the expected phrase");
-  step("transcript decrypted; it contains the expected phrase");
+  // SMOKE_MIN_WORDS guards against an engine that silently drops parts of a longer recording.
+  const count = words(text).trim().split(" ").length;
+  const least = Number(process.env.SMOKE_MIN_WORDS ?? 0);
+  if (count < least) throw new Error(`transcript has ${count} words; at least ${least} expected`);
+  step(`transcript decrypted; it contains the expected phrase (${count} words)`);
 } else {
   const expected = createHash("sha256").update(bytes).digest("hex");
   if (!text.includes(expected)) throw new Error("transcript does not carry the file's fingerprint");
