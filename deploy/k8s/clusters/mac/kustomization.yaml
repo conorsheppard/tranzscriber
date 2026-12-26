@@ -15,4 +15,4 @@ images:
   # tag: a digest names exact bytes, so what was tested is what runs.
   - name: tzworker
     newName: host.lima.internal:5001/tranzscriber/worker
-    digest: sha256:5edd10a41e63eee5d68eff09e0c8954dc0eea0850786ddcfb32e8827b7e017b7
+    digest: sha256:0bef471c02bcb3ab1194933623231affeeab51d0c3311d44aaebcedeaf36bb3c
