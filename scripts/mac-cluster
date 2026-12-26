@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# Manage the Mac cluster: single-node K3s in a Lima VM, reconciled by Flux.
+#
+#   scripts/mac-cluster up        create the VM, install K3s and Flux, bootstrap the namespace
+#   scripts/mac-cluster promote   build the worker image, push it, pin its digest, push manifests
+#   scripts/mac-cluster push      push the manifests in deploy/k8s as they are
+#   scripts/mac-cluster status    what Flux has applied and what is running
+#   scripts/mac-cluster down      delete the VM and the local registry
+#
+# Needs: limactl, flux, kubectl, docker. Local secrets come from scripts/dev-setup.mjs.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+VM=tz
+K3S_VERSION="v1.37.4+k3s1"
+REGISTRY_PORT=5001                                  # 5000 is taken by AirPlay on macOS
+PUSH_REGISTRY="localhost:${REGISTRY_PORT}"          # how the Mac reaches the registry
+PULL_REGISTRY="host.lima.internal:${REGISTRY_PORT}" # how the VM reaches the same registry
+export KUBECONFIG="${ROOT}/.dev/kubeconfig"
+OVERLAY="${ROOT}/deploy/k8s/clusters/mac"
+
+up() {
+  [ -f "${ROOT}/.dev/worker-token.txt" ] || { echo "run: node scripts/dev-setup.mjs" >&2; exit 1; }
+
+  docker inspect tz-registry >/dev/null 2>&1 ||
+    docker run -d --name tz-registry --restart unless-stopped -p "127.0.0.1:${REGISTRY_PORT}:5000" registry:3 >/dev/null
+
+  if ! limactl list -q | grep -qx "${VM}"; then
+    limactl start --name "${VM}" --tty=false "${ROOT}/infra/lima/tranzscriber.yaml"
+  elif [ "$(limactl list "${VM}" --format '{{.Status}}')" != "Running" ]; then
+    limactl start "${VM}"
+  fi
+
+  limactl copy "${ROOT}/infra/node/install-k3s.sh" "${VM}:/tmp/install-k3s.sh"
+  limactl shell "${VM}" sudo env K3S_VERSION="${K3S_VERSION}" LOCAL_REGISTRY="${PULL_REGISTRY}" sh /tmp/install-k3s.sh
+
+  # Lima forwards the VM's API server port to 127.0.0.1 on the Mac.
+  limactl shell "${VM}" sudo cat /etc/rancher/k3s/k3s.yaml >"${KUBECONFIG}"
+  chmod 600 "${KUBECONFIG}"
+
+  # Only the two controllers this cluster uses: fetch a source, apply a kustomization.
+  flux install --components=source-controller,kustomize-controller
+
+  kubectl apply -k "${ROOT}/deploy/k8s/bootstrap"
+  # The secret is created from files outside the repository; it is never in Git or in the OCI artifact.
+  kubectl -n tranzscriber create secret generic worker-secrets \
+    --from-file=token="${ROOT}/.dev/worker-token.txt" \
+    --from-file=identity="${ROOT}/.dev/pool-identity.txt" \
+    --dry-run=client -o yaml | kubectl apply -f -
+  kubectl apply -f "${OVERLAY}/bootstrap/flux-sync.yaml"
+  echo "Cluster is up. Next: scripts/mac-cluster promote"
+}
+
+push() {
+  flux push artifact "oci://${PUSH_REGISTRY}/tranzscriber/manifests:mac" \
+    --insecure-registry --path "${ROOT}/deploy/k8s" \
+    --source "local" --revision "$(git -C "${ROOT}" rev-parse --short HEAD)$(git -C "${ROOT}" diff --quiet -- deploy || echo -dirty)"
+  # Do not wait for the next poll: fetch the new artifact and apply it now.
+  flux -n tranzscriber reconcile source oci manifests
+  flux -n tranzscriber reconcile kustomization worker
+}
+
+promote() {
+  docker build -q -t "${PUSH_REGISTRY}/tranzscriber/worker:build" "${ROOT}/apps/worker" >/dev/null
+  docker push -q "${PUSH_REGISTRY}/tranzscriber/worker:build" >/dev/null
+  digest="$(docker inspect --format '{{index .RepoDigests 0}}' "${PUSH_REGISTRY}/tranzscriber/worker:build" | cut -d@ -f2)"
+  sed -i '' -E "s|^(    digest: )sha256:[0-9a-f]{64}|\1${digest}|" "${OVERLAY}/kustomization.yaml"
+  echo "worker image ${digest}"
+  push
+}
+
+status() {
+  flux -n tranzscriber get sources oci
+  flux -n tranzscriber get kustomizations
+  kubectl -n tranzscriber get deploy,pods,networkpolicy -o wide
+}
+
+down() {
+  limactl delete -f "${VM}"
+  docker rm -f tz-registry
+  rm -f "${KUBECONFIG}"
+}
+
+case "${1:-}" in
+  up | push | promote | status | down) "$1" ;;
+  *) sed -n '2,12p' "$0"; exit 1 ;;
+esac

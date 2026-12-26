@@ -1,0 +1,99 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+  labels: { app.kubernetes.io/name: worker }
+spec:
+  replicas: 1
+  # Recreate, not RollingUpdate: the old pod is stopped before the new one starts. The node
+  # should run one transcription at a time, not two, and the lease protocol already makes
+  # a gap in processing harmless (jobs wait in the queue).
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app.kubernetes.io/name: worker }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: worker }
+    spec:
+      # The worker never talks to the Kubernetes API, so it gets no credentials for it.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # On shutdown the worker finishes the job in hand. Kubernetes waits this long after
+      # SIGTERM before killing it: long enough for the longest accepted recording.
+      terminationGracePeriodSeconds: 1500
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001 # lets the non-root user read the mounted secret files
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: worker
+          image: tzworker # replaced with a registry and digest by each cluster's overlay
+          env:
+            - { name: TZ_API_URL, value: "http://control-plane.invalid" } # set per cluster
+            - { name: TZ_TOKEN_FILE, value: /secrets/token }
+            - { name: TZ_IDENTITY_FILE, value: /secrets/identity }
+            # The smallest model that transcribes acceptably; see docs/measurements for the comparison.
+            - { name: TZ_MODEL, value: base.en }
+            # One thread per core the node can spare. More threads than cores makes it slower.
+            - { name: TZ_THREADS, value: "2" }
+          ports:
+            - { name: health, containerPort: 8080 } # probes and metrics only; there is no Service
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          # Started: the engine transcribed its built-in test clip. Until this passes the
+          # other two probes do not run; if it never passes, the pod is restarted.
+          startupProbe:
+            httpGet: { path: /q/health/started, port: health }
+            periodSeconds: 2
+            failureThreshold: 90
+          # Live: the worker's loop still exists. Generous timing, because both cores are
+          # busy during a job and a slow answer must not get a working pod killed.
+          livenessProbe:
+            httpGet: { path: /q/health/live, port: health }
+            periodSeconds: 20
+            timeoutSeconds: 10
+            failureThreshold: 6
+          # Ready: the control plane is answering this worker, which proves the token, the
+          # network path and the policy all work. There is no Service to route traffic;
+          # readiness is roll-out health only (Flux waits for it).
+          readinessProbe:
+            httpGet: { path: /q/health/ready, port: health }
+            periodSeconds: 5
+            timeoutSeconds: 10
+          resources:
+            # Memory request equals limit, so the scheduler reserves what the pod may use and
+            # the node cannot be overcommitted. No CPU limit: a limit would throttle
+            # transcription even when the node is otherwise idle.
+            #
+            # What the memory covers, measured for the longest accepted recording (65 minutes):
+            # whisper.cpp about 1,000 Mi (it holds the whole recording in memory in several
+            # forms; the model is the smaller part), the JVM about 260 Mi, and the audio in
+            # the memory-backed work volume up to about 220 Mi. With 1.5 Gi the kernel had to
+            # keep reclaiming memory and transcription ran at half speed.
+            # See docs/measurements/2026-12-26-model-benchmark.md.
+            requests: { cpu: 250m, memory: 2Gi }
+            limits: { memory: 2Gi }
+          volumeMounts:
+            - { name: secrets, mountPath: /secrets, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+            - { name: work, mountPath: /work }
+            - { name: spool, mountPath: /spool }
+      volumes:
+        - name: secrets
+          secret:
+            secretName: worker-secrets # created at bootstrap from outside the repository
+            defaultMode: 0440
+        - name: tmp
+          emptyDir: { sizeLimit: 64Mi }
+        # Decrypted audio exists only here, and only while its job runs. Memory-backed: it
+        # is never written to the node's disk, counts against the pod's memory limit, and is
+        # gone when the pod is.
+        - name: work
+          emptyDir: { medium: Memory, sizeLimit: 512Mi }
+        # Finished, sealed results waiting for the control plane to accept them.
+        - name: spool
+          emptyDir: { sizeLimit: 64Mi }

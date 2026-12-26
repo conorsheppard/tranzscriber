@@ -1,0 +1,7 @@
+{
+  "name": "@tranzscriber/smoke",
+  "private": true,
+  "type": "module",
+  "scripts": { "smoke": "node src/smoke.ts" },
+  "dependencies": { "@tranzscriber/client": "workspace:*" }
+}

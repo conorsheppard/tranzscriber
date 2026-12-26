@@ -1,0 +1,30 @@
+# Tells Flux where the desired state lives and how to apply it. Applied once at bootstrap.
+#
+# Source: an OCI artifact (the deploy/k8s directory, packed and pushed to the local
+# registry by `scripts/mac-cluster push`). The cloud cluster will use the public Git
+# repository with signed tags instead; there is no remote repository yet. See docs/adr/0005.
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: OCIRepository
+metadata:
+  name: manifests
+  namespace: tranzscriber
+spec:
+  interval: 1m
+  url: oci://host.lima.internal:5001/tranzscriber/manifests
+  ref: { tag: mac }
+  insecure: true # plain HTTP to a registry on this machine; development only
+---
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: worker
+  namespace: tranzscriber
+spec:
+  interval: 10m
+  sourceRef: { kind: OCIRepository, name: manifests }
+  path: ./clusters/mac
+  prune: true # objects removed from the source are removed from the cluster
+  wait: true # a revision counts as applied only when its pods are ready
+  timeout: 3m
+  serviceAccountName: flux-reconciler # apply with namespace-scoped rights only
+  targetNamespace: tranzscriber

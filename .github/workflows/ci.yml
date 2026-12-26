@@ -1,0 +1,83 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# The workflow only reads the repository. It uses no secrets, so pull requests from
+# forks run the same checks safely.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Third-party actions are pinned to a commit, not a tag: a tag can be moved to different code.
+jobs:
+  checks:
+    name: types and unit tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: 26, cache: pnpm }
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm -r typecheck
+      # api: in workerd against local D1. client: against the shared encryption vectors. web: logic.
+      - run: pnpm -r test
+      - name: preview URLs stay disabled
+        run: grep -q '"preview_urls": false' apps/api/wrangler.jsonc
+      - name: manifests render
+        run: |
+          kubectl kustomize deploy/k8s/bootstrap > /dev/null
+          kubectl kustomize deploy/k8s/clusters/mac > /dev/null
+          kubectl kustomize deploy/k8s/clusters/ci > /dev/null
+
+  worker:
+    name: worker image and tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The image's test stage runs the JUnit tests with the same JDK and dependencies it ships with.
+      - run: docker build --target test apps/worker
+
+  end-to-end:
+    name: ephemeral stack (control plane, cluster, browser)
+    runs-on: ubuntu-24.04
+    needs: [checks, worker]
+    env:
+      CI: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: 26, cache: pnpm }
+      - run: pnpm install --frozen-lockfile
+      - name: install k3d (checksum verified)
+        run: |
+          curl -fsSLo k3d https://github.com/k3d-io/k3d/releases/download/v5.9.0/k3d-linux-amd64
+          echo "06d8f25bc3a971c4eb29e0ff08429b180402db0f4dec838c9eac427e296800a0  k3d" | sha256sum -c -
+          sudo install -m 755 k3d /usr/local/bin/k3d
+      - name: start the control plane
+        run: |
+          pnpm --filter @tranzscriber/web build
+          node scripts/dev-setup.mjs
+          # 0.0.0.0 so the cluster's containers can reach it through the Docker bridge.
+          (cd apps/api && nohup pnpm exec wrangler dev --env dev --port 8787 --ip 0.0.0.0 > /tmp/wrangler.log 2>&1 &)
+          for i in $(seq 1 60); do curl -fs http://localhost:8787/v1/health && break; sleep 1; done
+      - name: cluster test (deploy from real manifests, smoke test, policy assertions)
+        run: scripts/ci-cluster-test
+      - name: browser tests
+        run: |
+          # A worker outside the cluster serves these; the cluster above has been deleted.
+          # The fake engine returns a fingerprint of the audio it received, which is what these tests assert.
+          docker run -d --network host -v "$PWD/.dev":/secrets:ro --user "$(id -u)" \
+            --tmpfs /work:mode=1777 --tmpfs /spool:mode=1777 -e TZ_ENGINE=fake \
+            -e TZ_API_URL=http://localhost:8787 -e TZ_TOKEN_FILE=/secrets/worker-token.txt \
+            -e TZ_IDENTITY_FILE=/secrets/pool-identity.txt tzworker:ci
+          cd apps/web && pnpm exec playwright install --with-deps chromium && pnpm exec playwright test
+      - if: failure()
+        run: tail -100 /tmp/wrangler.log

@@ -1,0 +1,23 @@
+node_modules/
+dist/
+.wrangler/
+.dev.vars
+*.local
+.env
+.env.*
+!.env.example
+coverage/
+.DS_Store
+# secrets and key material never belong in this public repository
+*.key
+*.pem
+secrets/
+.dev.vars.*
+# local development secrets written by scripts/dev-setup.mjs
+.dev/
+test-results/
+playwright-report/
+# Maven build output
+target/
+# benchmark data and raw output (public test sets are downloaded, not committed)
+.bench/

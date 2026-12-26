@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Benchmark the speech models on public test sets. Downloads LibriSpeech test-clean and
+# test-other (about 675 MB, once), runs each model in the worker image on 2 CPUs, and
+# prints a Markdown report. Raw output stays in .bench/ (not committed).
+#
+#   bench/run                 # base.en against tiny.en
+#   MODELS="base.en" STEP=12 bench/run
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+DATA="${ROOT}/.bench/data"; OUT="${ROOT}/.bench/out"
+MODELS="${MODELS:-base.en tiny.en}"
+mkdir -p "${DATA}" "${OUT}"
+
+for set in test-clean test-other; do
+  if [ ! -d "${DATA}/LibriSpeech/${set}" ]; then
+    [ -f "${DATA}/${set}.tar.gz" ] || curl -fL -o "${DATA}/${set}.tar.gz" "https://www.openslr.org/resources/12/${set}.tar.gz"
+    # The archives are pinned: a changed or corrupted download stops here.
+    (cd "${DATA}" && grep " ${set}.tar.gz\$" "${ROOT}/bench/datasets.sha256" | shasum -a 256 -c -)
+    tar -xzf "${DATA}/${set}.tar.gz" -C "${DATA}"
+  fi
+done
+
+docker build -q --build-arg MODELS="${MODELS}" -t tzworker:bench "${ROOT}/apps/worker" >/dev/null
+rm -rf "${OUT:?}"/*
+# --cpus 2: the size of the node the service runs on. Nothing else should be busy on the machine.
+docker run --rm --cpus 2 --memory 2g --user "$(id -u)" --entrypoint bash \
+  -v "${DATA}":/data:ro -v "${OUT}":/out -v "${ROOT}/bench/in-container.sh":/bench.sh:ro \
+  -e MODELS="${MODELS}" -e STEP="${STEP:-6}" -e THREADS="${THREADS:-2}" tzworker:bench /bench.sh
+node "${ROOT}/bench/score.ts" "${OUT}"

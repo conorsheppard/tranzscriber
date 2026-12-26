@@ -1,0 +1,21 @@
+# The identity Flux uses to apply manifests. It is an admin of the tranzscriber namespace
+# and nothing else, so a bad or malicious manifest cannot touch the rest of the cluster.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: flux-reconciler
+  namespace: tranzscriber
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: flux-reconciler
+  namespace: tranzscriber
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: admin # built-in role; bound here with a RoleBinding, so it applies to this namespace only
+subjects:
+  - kind: ServiceAccount
+    name: flux-reconciler
+    namespace: tranzscriber

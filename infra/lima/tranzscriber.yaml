@@ -1,0 +1,23 @@
+# Lima VM for the Mac cluster: a small Linux machine that plays the role of the cloud node.
+# K3s is installed afterwards by infra/node/install-k3s.sh, the same script the cloud
+# node will use, so this file stays a plain machine definition.
+#
+#   scripts/mac-cluster up
+minimumLimaVersion: 2.0.0
+# Ubuntu 24.04 (kernel 6.8), not the newest LTS: on an Intel Mac, Apple's virtualisation
+# framework cannot boot Linux 6.12 or later before macOS 15.5 (lima-vm/lima#3334).
+# Revisit when the Mac is upgraded. See docs/adr/0004.
+base: template:_images/ubuntu-24.04
+
+# Sized like the planned cloud node's share for the worker, minus headroom for the Mac.
+cpus: 2
+memory: 4GiB
+disk: 20GiB
+
+# No host directories are shared with the VM: the cluster gets only what is pushed to it.
+mounts: []
+
+# K3s brings its own containerd.
+containerd:
+  system: false
+  user: false

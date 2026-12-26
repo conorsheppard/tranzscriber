@@ -1,0 +1,23 @@
+# Throwaway cluster used by scripts/ci-cluster-test (k3d, in CI and locally).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: tranzscriber
+resources:
+  - ../../base
+  - control-plane-egress.yaml
+patches:
+  - target: { kind: Deployment, name: worker }
+    patch: |
+      - op: replace
+        path: /spec/template/spec/containers/0/env/0/value
+        value: http://host.k3d.internal:8787
+      # The image is loaded straight into the cluster's node, so there is no registry to pull from.
+      - op: add
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: Never
+images:
+  # A tag, not a digest: an image imported into a node has no registry digest. This is
+  # the one place a tag is allowed, and the image never leaves the test run.
+  - name: tzworker
+    newName: tzworker
+    newTag: ci
