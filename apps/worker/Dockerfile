@@ -1,25 +1,60 @@
 # syntax=docker/dockerfile:1
-# The base image is pinned by digest so a rebuild cannot silently pick up a different base.
-FROM python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534 AS base
+# Three independent build stages (whisper.cpp, models, the Java application), then a small runtime image.
 
-FROM base AS build
+# --- whisper.cpp, built from a pinned release tag -------------------------------------------
+FROM debian:13-slim AS whisper
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake git ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+ARG WHISPER_CPP_VERSION=v1.9.6
+RUN git clone --depth 1 --branch ${WHISPER_CPP_VERSION} https://github.com/ggml-org/whisper.cpp /src
 WORKDIR /src
-COPY requirements.lock .
-# --require-hashes: every package must match a hash recorded in the lock file.
-RUN python -m venv /venv && /venv/bin/pip install --no-cache-dir --require-hashes -r requirements.lock
-COPY pyproject.toml .
+# GGML_NATIVE=OFF: do not tune for the build machine's CPU, so the image runs on any CPU of
+# its architecture. Static libraries make whisper-cli a single file to copy.
+RUN cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF \
+      -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_SERVER=OFF \
+ && cmake --build build -j"$(nproc)" --target whisper-cli
+
+# --- models, each verified against a pinned SHA-256 -----------------------------------------
+FROM debian:13-slim AS models
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && rm -rf /var/lib/apt/lists/*
+WORKDIR /models
+# Which Whisper models to include. The default image carries base.en; the benchmark image carries both.
+ARG MODELS="base.en"
+COPY models.sha256 .
+RUN set -eu; \
+    for m in ${MODELS}; do \
+      curl -fsSLo "ggml-${m}.bin" "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-${m}.bin"; \
+      grep " ggml-${m}.bin\$" models.sha256 | sha256sum -c -; \
+    done; \
+    curl -fsSLo ggml-silero-vad.bin https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin; \
+    grep ' ggml-silero-vad.bin$' models.sha256 | sha256sum -c -; \
+    rm models.sha256
+
+# --- the Java application ---------------------------------------------------------------------
+FROM maven:3.9-eclipse-temurin-25 AS build
+WORKDIR /src
+COPY pom.xml .
+# Dependencies are fetched in their own layer, so editing code does not download them again.
+RUN --mount=type=cache,target=/root/.m2 mvn -B -q dependency:go-offline -DskipTests || true
 COPY src ./src
-RUN /venv/bin/pip install --no-cache-dir --no-deps .
+RUN --mount=type=cache,target=/root/.m2 mvn -B -q package -DskipTests
 
 FROM build AS test
-RUN /venv/bin/pip install --no-cache-dir pytest
-COPY tests ./tests
-RUN /venv/bin/python -m pytest -q
+RUN --mount=type=cache,target=/root/.m2 mvn -B test
 
-FROM base AS runtime
-# A fixed numeric user, so Kubernetes can verify runAsNonRoot without reading /etc/passwd.
-RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin worker
-COPY --from=build /venv /venv
+# --- runtime ----------------------------------------------------------------------------------
+FROM eclipse-temurin:25-jre AS runtime
+# ffmpeg decodes uploads; libgomp is whisper.cpp's threading runtime.
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg libgomp1 && rm -rf /var/lib/apt/lists/* \
+ && useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin worker
+COPY --from=whisper /src/build/bin/whisper-cli /usr/local/bin/whisper-cli
+COPY --from=models /models /models
+# An 11-second public-domain clip (from the whisper.cpp repository) for the start-up self-test.
+COPY --from=whisper /src/samples/jfk.wav /usr/local/share/tranzscriber/selftest.wav
+COPY --from=build /src/target/quarkus-app /app
 USER 10001
-ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
-ENTRYPOINT ["/venv/bin/tzworker"]
+EXPOSE 8080
+# MaxRAMPercentage: the JVM's heap is a share of the container's memory limit, leaving the
+# rest for whisper-cli and the decoded audio, which live outside the heap.
+ENV JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=25 -XX:+ExitOnOutOfMemoryError -Djava.util.logging.manager=org.jboss.logmanager.LogManager"
+ENTRYPOINT ["java", "-jar", "/app/quarkus-run.jar"]

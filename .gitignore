@@ -6,10 +6,6 @@ dist/
 .env
 .env.*
 !.env.example
-__pycache__/
-.venv/
-.pytest_cache/
-*.pyc
 coverage/
 .DS_Store
 # secrets and key material never belong in this public repository
@@ -21,3 +17,5 @@ secrets/
 .dev/
 test-results/
 playwright-report/
+# Maven build output
+target/

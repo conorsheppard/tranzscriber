@@ -3,8 +3,8 @@ import { Decrypter } from "age-encryption";
 import { describe, expect, it } from "vitest";
 import { encryptPart, fromIdentity, importContentKey, newContentKey, newTranscriptIdentity, openTranscript } from "../src/crypto.ts";
 
-// The same vectors the Python worker's tests read: both sides must agree on the format.
-const v = JSON.parse(readFileSync(new URL("../../../apps/worker/tests/vectors.json", import.meta.url), "utf8"));
+// The same vectors the Java worker's tests read: both sides must agree on the format.
+const v = JSON.parse(readFileSync(new URL("../../../apps/worker/src/test/resources/vectors.json", import.meta.url), "utf8"));
 const hex = (s: string) => Uint8Array.from(s.match(/../g)!.map((b) => parseInt(b, 16)));
 const toHex = (b: Uint8Array) => [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
 
