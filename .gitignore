@@ -19,3 +19,5 @@ test-results/
 playwright-report/
 # Maven build output
 target/
+# benchmark data and raw output (public test sets are downloaded, not committed)
+.bench/

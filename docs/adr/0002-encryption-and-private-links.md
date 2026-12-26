@@ -17,7 +17,7 @@
 
 - AES-GCM is in every browser's WebCrypto, so the bulk encryption needs no library code.
 - age gives public-key encryption with a small, audited format and compatible
-  implementations in TypeScript and Rust/Python. Both sides are tested against one vector file.
+  implementations in TypeScript and Java (see 0007). Both sides are tested against one vector file.
 - Part number as nonce is safe because a key serves one job. Job id, part number and part
   count are authenticated, so parts cannot be moved, reordered or dropped unnoticed.
 

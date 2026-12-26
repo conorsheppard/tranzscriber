@@ -11,3 +11,4 @@ Short records of decisions that shape the system, and of every deviation from
 | [0004](0004-local-development-substitutes.md) | Local substitutes: object store simulator, Ubuntu 24.04 VM |
 | [0005](0005-flux-oci-source-on-mac.md) | The Mac cluster reconciles from an OCI artifact, not Git |
 | [0006](0006-milestone-1-scope.md) | What milestone 1 leaves out |
+| [0007](0007-java-worker-whisper-cpp.md) | The worker is Java (Quarkus) and runs whisper.cpp as a child process |

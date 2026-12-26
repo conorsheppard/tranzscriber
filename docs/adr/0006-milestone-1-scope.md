@@ -16,3 +16,9 @@ path works end to end, with the least behaviour that proves it.
 
 The `invites` and `workers` breaker columns are in the first migration so that later
 milestones add behaviour, not schema changes to live tables.
+
+## Update, 2026-12-26
+
+The first two rows are done except for the sandbox: the worker transcribes speech, sends
+heartbeats on its own thread, spools results, runs a start-up self-test and has start-up,
+liveness and readiness probes. See [0007](0007-java-worker-whisper-cpp.md).
