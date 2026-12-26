@@ -1,7 +1,41 @@
 # Tranzscriber — architecture
 
-The design this repository implements, as agreed before implementation began (2026-12-19).
+The design this repository implements. Agreed before implementation began (2026-12-19) and
+revised on 2026-12-26, when the worker moved from Python to Java with whisper.cpp.
 Decisions made since, and deviations from this document, are recorded in [`adr/`](adr/).
+
+## Revision of 2026-12-26: Java worker with whisper.cpp
+
+**What changes:** only the worker's implementation and the speech model. The control plane, worker protocol, lease rules, encryption format, interface, manifests' security posture and delivery pipeline are unchanged. The Python worker is deleted once the Java worker passes the same end-to-end tests.
+
+**Integration chosen: a whisper.cpp subprocess per job**, behind the engine interface.
+
+| Option | For | Against | Verdict |
+|---|---|---|---|
+| Subprocess (`whisper-cli` per job) | A crash or leak in native code cannot take down the JVM that holds the lease and heartbeat. Untrusted audio is parsed in a process that can be sandboxed away from the pool key and token. Pinned upstream release, no binding layer. Works unchanged under native compilation. | Model reloaded per job (under a second, against minutes of work). Progress read from the process's output. | **Chosen** |
+| Java bindings (JNI/JNA) | Model stays loaded; no process start. | Published bindings are stale (official artifact 2023; whisper-jni bundles 1.7.1 against upstream 1.9.6). A native crash kills the worker mid-lease. Audio parsing shares an address space with the secrets. JNA is awkward under native compilation. | Rejected |
+| Sidecar `whisper-server` | Model stays loaded; container-level isolation with no secrets mounted; good native-sidecar practice. | Upstream ships it as an example with a security warning. No progress, no cancellation of a running inference, hour-long HTTP requests. Two containers to version; the worker no longer runs as one plain container. | Deferred to the lab (L3) as an alternative engine |
+
+**Measured on this Mac (2 cores, portable x86-64 build, 5.5 min of audio):** tiny.en 14× real time, 300 MB peak; base.en 7× real time, 410 MB peak. Found while building: FFmpeg cannot decode some MP4/M4A files from a pipe (the index is at the end of the file), so decrypted audio goes to a memory-backed volume instead of a pipe; it never reaches the node's disk.
+
+**Implications**
+
+1. **Idle-instance reclamation.** The memory shield assumed a 2–3.5 GB resident model. base.en is about 0.4 GB and is loaded only while a job runs, so an 8 GB node would idle at roughly 19% memory, under Oracle's 20% line. Response: size the node to the workload (2 OCPU with 4 GB puts idle memory near 37%), decided from measurement in M4; the control plane's auto-start remains the recovery path. No artificial load.
+2. **Accuracy.** base.en is markedly less accurate than the models first shortlisted, especially on accents, noise and overlapping speech. Accepted by the owner's choice of the smallest reasonable model; the benchmark quantifies it and the model is one setting.
+3. **Sandboxing needs a small native launcher.** A JVM cannot apply seccomp or Landlock to a child before it starts. A launcher of about 100 lines of C applies them and then starts FFmpeg or whisper-cli. Until it lands, the children get a scrubbed environment, resource limits and timeouts only.
+4. **Encryption in Java.** AES-GCM is in the JDK. age comes from the `jagged` library (Apache-2.0, one maintainer, last release 2024). Interoperability is pinned by the shared test vectors; if it fails them, the fallback is the reference `age` binary as a subprocess.
+5. **Image and memory.** The image carries a JRE, FFmpeg, two small binaries and the model (about 150 MB for base.en). As built it is about 1.5 GB, most of it FFmpeg's libraries. The pod's memory limit (1.5 GiB) covers JVM plus one whisper process plus the audio in the work volume (about 115 MB an hour decoded).
+6. **Simpler model evaluation.** One engine, two models, public test sets, run as a Kubernetes Job. The multi-engine bake-off is dropped.
+
+**Order of work**
+
+1. Java worker skeleton (Quarkus 4, JVM mode, Java 25): protocol client, decryption, sealing; passes the shared encryption vectors.
+2. Independent heartbeat thread; graceful shutdown; failure classes; fake engine kept for tests.
+3. whisper.cpp engine: FFmpeg → `whisper-cli` pipeline with built-in voice detection; model and thread count configurable.
+4. Image (multi-stage, pinned, non-root), manifests (memory, grace period, probes), Makefile, CI.
+5. Benchmark tiny.en against base.en on public test sets; record results; confirm or change the default.
+6. Remove the Python worker; update documents and decision records.
+7. Sandbox launcher (seccomp, Landlock), then metrics.
 
 ## Context
 
@@ -26,6 +60,8 @@ Decisions made since, and deviations from this document, are recorded in [`adr/`
 | Access | Open demo with a small anonymous allowance behind a bot check; an invite code unlocks full limits. |
 | Bot check | Cloudflare Turnstile, isolated on a separate origin so no third-party script runs on pages that hold keys. |
 | Application scope | Lean: no tenants, plans, entitlements or accounts. Boundaries kept as functions and interfaces. |
+| Worker runtime | Java 25 with Quarkus (JVM mode; native compilation explored later). whisper.cpp as a subprocess. |
+| Speech model | Whisper base.en by default, configurable; tiny.en benchmarked against it. |
 | Engineering scope | Kubernetes, GitOps (Flux), OpenTofu, CI/CD, automated tests, Grafana Cloud observability, security controls, configurable limits, pre-launch model benchmark. |
 | Test environments | Ephemeral, not a permanent staging environment. |
 | Kubernetes learning | Full learning track, including a documented recovery process for the cloud node. |
@@ -196,7 +232,7 @@ Polling: clients every 15–30 s while transcribing, scaled to the estimated wai
 1. The browser generates a random 256-bit content key per job.
 2. Each part is encrypted with AES-256-GCM (WebCrypto). The part number is the nonce, and job id, part number and part count are bound in as associated data, so parts cannot be reordered, dropped or moved between jobs.
 3. The content key is wrapped with age (X25519) to the **audio pool key** and stored on the job as `key_envelope`.
-4. The worker unwraps the envelope, decrypts parts as it streams them and pipes plaintext to the decoder. Plaintext never touches disk.
+4. The worker unwraps the envelope and decrypts parts as it streams them into a memory-backed work volume for the decoder. Plaintext never touches disk.
 
 **Key management**
 
@@ -223,12 +259,15 @@ One pool key, not one per node, so any worker in the pool can process any queued
 
 ## Worker
 
-- Python, multi-arch image (arm64, amd64). Weights baked in, pinned by checksum, data-only formats.
-- Pipeline: decrypt stream → sandboxed FFmpeg (format allow-list; seccomp without sockets; Landlock without access to secrets; resource limits) → Silero VAD → engine (`ASR_MODEL`) → plain text with paragraph breaks → seal.
-- Start-up self-test across every accepted container and codec, tied to the start-up probe.
+- Java 25, Quarkus 4 in JVM mode. The only inbound port serves health and metrics. Multi-arch image (arm64, amd64) in M4.
+- Pipeline: decrypt stream to a file on a memory-backed volume → `ffprobe` (format allow-list, length check) → FFmpeg (to 16 kHz mono WAV) → `whisper-cli` with built-in Silero voice detection → plain text with paragraph breaks → seal. Plaintext audio exists only in memory and is deleted when its job ends.
+- whisper.cpp built from a pinned release tag; model files pinned by SHA-256 and baked into the image; `TZ_MODEL` and `TZ_THREADS` select model and threads.
+- Heartbeat on its own thread, independent of the pipeline. A `stop` answer cancels the job; after `lost` the worker finishes and submits anyway.
+- Children run with an empty environment, resource limits and a deadline; then under the sandbox launcher (seccomp without sockets, Landlock without access to secrets).
+- Start-up self-test: transcribe a bundled short clip; tied to the start-up probe.
 - Result spool on an `emptyDir`, flushed before the first claim; retried until accepted or 410.
 - On SIGTERM: stop claiming, finish the job (grace 25 min), flush, exit.
-- Exposes `/metrics`; writes structured JSON logs with no content. Decoder error output is never logged.
+- Micrometer metrics in Prometheus format; structured JSON logs with no content. Decoder and engine error output is never logged.
 
 ## Kubernetes
 
@@ -236,7 +275,7 @@ One pool key, not one per node, so any worker in the pool can process any queued
 
 | Item | Choice |
 |---|---|
-| Node | `VM.Standard.A1.Flex`, 2 OCPU, 8 GB. No inbound rules except SSH from the owner's address. |
+| Node | `VM.Standard.A1.Flex`, 2 OCPU; memory 4–8 GB, decided from measurement in M4 (see revision v12). No inbound rules except SSH from the owner's address. |
 | K3s | Pinned release; single server, SQLite; Traefik, ServiceLB and metrics-server disabled. Upgraded quarterly by hand at first. |
 | GitOps | Flux (source and kustomize controllers). Verifies tag signatures with a key held off GitHub. Reconciler scoped to the worker namespace; cluster-scoped objects applied at bootstrap. |
 | Worker | One Deployment, one replica, `Recreate` strategy. Memory request equals limit; CPU request, no limit. Non-root, read-only root, no service-account token, restricted pod security. |
@@ -265,11 +304,11 @@ Each drill leaves a dated report in `docs/drills/`. Nothing in the learning scop
 |---|---|---|
 | CPU | Busy 1–3 h a week; 8.4 h a week is needed to lift the 95th percentile | Yes |
 | Network | Kilobytes per second on average | Yes |
-| Memory | Estimated 2.1–3.5 GB of 8 GB (26–44%) with the model resident | No, if the estimate holds |
+| Memory | With base.en loaded only during jobs: about 1.5 GB idle. That is 19% of 8 GB, or 37% of 4 GB | Depends on node size: yes at 8 GB, no at 4 GB |
 
 **Likelihood**
 
-- Low while the worker pod is running: memory alone keeps the instance outside the rule.
+- Depends on node size since the move to a small model (revision v12). On a 4 GB node idle memory keeps the instance outside the rule; on 8 GB it does not, and reclamation becomes likely within weeks of low use.
 - Rises to likely if the worker is down or quarantined for 7 days (the platform alone is an estimated 12–19%), or if Oracle's metric does not count the model's memory. Both are measured in M0.
 - Memory is the only shield, and it rests on estimates. No artificial load is used to evade the rule.
 - Separate, unquantifiable risks: capacity or policy changes (the allowance was halved in 2026) and account closure.
@@ -331,7 +370,7 @@ Each drill leaves a dated report in `docs/drills/`. Nothing in the learning scop
 - Cloudflare's documentation recommends separate accounts for environments; the free plan allows 10 D1 databases an account, so environments are deleted, not accumulated.
 - Not available at $0: an ephemeral cloud Kubernetes node. The cluster side of every environment is k3d in CI or the Mac cluster.
 
-**Pipeline checks:** lint and types; unit and integration tests in the Workers runtime; pytest; lease property tests including roll-out and outage interleavings; access matrix from the route list; queue simulation; query plan and rows-read assertions on a seeded table; worker-protocol schemas; manifest and OpenTofu validation; policy assertions on the CI cluster; log-safety test (a tagged file's tag appears in no shipped line); two-architecture image build.
+**Pipeline checks:** lint and types; unit and integration tests in the Workers runtime; JUnit (worker); lease property tests including roll-out and outage interleavings; access matrix from the route list; queue simulation; query plan and rows-read assertions on a seeded table; worker-protocol schemas; manifest and OpenTofu validation; policy assertions on the CI cluster; log-safety test (a tagged file's tag appears in no shipped line); two-architecture image build.
 
 **Release:** `scripts/promote-worker` opens a pull request changing the image digest; the owner signs a tag; the Mac cluster applies it first, then the cloud node. Migrations are expand-then-contract; the control plane deploys first and accepts the previous protocol version.
 
@@ -351,12 +390,11 @@ Grafana Cloud's free plan (no card) is the system that alerts.
 
 ## Speech model
 
-- Candidates: Parakeet TDT 0.6B v2 (int8 ONNX), Cohere Transcribe 2.0 Nano, one wildcard chosen for ARM support; faster-whisper small.en as control.
-- M0: a one-day speed and memory probe on the VM, with a throwaway script.
-- Pre-launch bake-off (M4, as Kubernetes Jobs on the VM): 2–3 hours of public test sets resembling real use plus stress clips. Measures: word error rate with confidence intervals, output on non-speech, speed, memory, failures.
-- Gates: permissive licence; peak memory at most 3 GB; at least 4× real time on the 65-minute file; no failures on stress clips.
-- Choice: lowest error among those passing; inside the confidence interval, the faster, then the more mature runtime.
-- Caveat: public sets flatter models trained on them and do not measure the owner's audio.
+- Engine: whisper.cpp. Default model base.en; tiny.en is the smaller candidate.
+- Benchmark: a Kubernetes Job (also runnable with Docker) over a fixed list of public recordings with reference transcripts: read speech (LibriSpeech test-clean and test-other samples) and conversational or meeting-like speech, plus stress clips (silence, music, noise).
+- Measures: word error rate after text normalisation, with a bootstrap confidence interval; output on non-speech; speed (× real time) on 2 cores; peak memory.
+- Rule: keep base.en unless tiny.en's error rate is within the confidence interval of base.en's. Gates: at least 4× real time on the cloud node; no output on silence; no failures.
+- Caveats: public sets flatter models trained on similar data and do not measure the owner's audio; speed measured on the Mac is x86-64 and must be repeated on the ARM node.
 
 ## Interface
 
@@ -374,7 +412,7 @@ apps/api/        Worker: src/index.ts, src/auth/{authenticate,policy}.ts, src/li
                  src/purge.ts, src/metrics.ts, migrations/, wrangler.jsonc
 apps/gate/       Gate Worker: Turnstile page, pass issuing
 apps/web/        React UI: upload (parts, resume), status, transcript, src/crypto/
-apps/worker/     Python worker: main, client, pipeline, decrypt, sandbox, seal, spool, selftest, engines/, Dockerfile
+apps/worker/     Java (Quarkus) worker: protocol client, crypto, pipeline, heartbeat, engines (fake, whisper.cpp), sandbox launcher (C), Dockerfile
 apps/smoke/      Smoke-test and canary client
 packages/contracts/  JSON Schemas for the worker protocol
 config/          limits.ts, workers.json (pool public key)
@@ -395,9 +433,9 @@ docs/            adr/, drills/, measurements/, runbook.md, threat-model.md, priv
 |---|---|
 | M0 | Oracle account and ARM instance obtained (European home region). Mac tooling installed (Lima, Node, pnpm). Spikes below resolved. |
 | M1 + L0 | Walking skeleton: create → encrypted multipart upload → queue → fake-engine worker running in K3s on the Mac, deployed by Flux → UI decrypts the result. CI runs the local ephemeral stack. |
-| M2 + L1 | Real pipeline: decrypt, sandboxed decode, VAD, one engine, sealing, heartbeats, failure classes, spool, self-test. Benchmark harness; resource budget measured. |
+| M2 + L1 | Java (Quarkus) worker with whisper.cpp: decrypt, decode, voice detection, sealing, heartbeats, failure classes, spool, self-test, sandbox launcher. tiny.en against base.en benchmark; resource budget measured. |
 | M3 | Demand management: tiers, invites, gate and admission pass, admission, wait estimate, states, breaker, purge. |
-| M4 + L2 | Cloud: OpenTofu, Vault, `cloud-init`, Flux with signed tags, promotion Mac → cloud, ephemeral cloud environment, production pipeline. Pre-launch bake-off. Recovery drills. |
+| M4 + L2 | Cloud: OpenTofu, Vault, `cloud-init`, Flux with signed tags, promotion Mac → cloud, ephemeral cloud environment, production pipeline. Model benchmark repeated on the ARM node. Recovery drills. |
 | M5 | Operability: Grafana rules and dashboards, synthetic checks, dead-man's switch, auto-start, canary, runbook, privacy notice, accessibility pass. Launch. |
 | L3 | Multi-node lab and drills. |
 
@@ -420,7 +458,7 @@ docs/            adr/, drills/, measurements/, runbook.md, threat-model.md, priv
 | Streaming parts through a free Worker to Oracle multipart (CPU for signing, minimum part size, request count) | Build the upload path first and measure. Fallback: Backblaze B2 adapter. |
 | Vault and instance identities on Always Free | Read a secret from the node. Fallback: bootstrap script over SSH. |
 | Oracle's memory metric and the idle rule | Record `MemoryUtilization` idle, with and without the worker. |
-| ASR speed on 2 ARM cores | Probe two candidates. |
+| whisper.cpp speed on 2 ARM cores | Repeat the tiny.en and base.en timing on the node (x86-64 result: 14× and 7× real time). |
 | K3s overhead and pod networking on Oracle's images | Measure; bring up a test pod first. |
 | seccomp and Landlock inside a pod | Sandbox a test decoder. |
 | Cross-origin gate frame with Turnstile; browser support for non-extractable keys and storage persistence | Test in Chrome, Firefox and Safari. |
